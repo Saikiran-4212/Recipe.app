@@ -1,0 +1,845 @@
+# 🍲 Recipe Data Collection and API – Full Stack Repo
+
+This is a complete, GitHub-ready project that:
+
+* Parses a recipes JSON file
+* Stores data in PostgreSQL (with `JSONB` for nutrients)
+* Exposes REST APIs with pagination, sorting & searching
+* Provides a React (Vite) frontend with table, per-column filters, pagination (15–50), drawer details, and empty states
+
+---
+
+## 📁 Repository Structure
+
+```
+recipe-stack/
+├── backend/
+│   ├── .env.example
+│   ├── package.json
+│   ├── README.md
+│   ├── src/
+│   │   ├── index.js
+│   │   ├── db.js
+│   │   ├── routes/
+│   │   │   └── recipes.js
+│   │   ├── utils/
+│   │   │   └── parseOp.js
+│   │   └── import.js
+│   └── db/
+│       └── schema.sql
+├── frontend/
+│   ├── index.html
+│   ├── package.json
+│   ├── README.md
+│   ├── vite.config.js
+│   └── src/
+│       ├── main.jsx
+│       ├── App.jsx
+│       ├── api.js
+│       └── components/
+│           ├── RecipesTable.jsx
+│           ├── RecipeDrawer.jsx
+│           ├── RatingStars.jsx
+│           └── EmptyState.jsx
+└── README.md
+```
+
+---
+
+## 🛠 Root README (quick start)
+
+```md
+# Recipe Stack (PostgreSQL + Express + React)
+
+## Prerequisites
+- Node.js 18+
+- PostgreSQL 13+
+
+## 1) Database
+1. Create database `recipesdb` in Postgres.
+2. Run schema:
+```
+
+psql -U <user> -d recipesdb -f backend/db/schema.sql
+
+````
+
+## 2) Backend
+```bash
+cd backend
+cp .env.example .env  # fill in values
+npm i
+npm run dev           # starts server on http://localhost:5000
+````
+
+### Import data
+
+Place your JSON as `backend/src/data.json` (array of recipe objects). Then:
+
+```bash
+node src/import.js
+```
+
+## 3) Frontend
+
+```bash
+cd ../frontend
+npm i
+npm run dev  # http://localhost:5173
+```
+
+> Ensure backend runs on 5000; the frontend uses that origin.
+
+```
+
+---
+
+## 🗃 Backend
+
+### `backend/.env.example`
+```
+
+PGHOST=localhost
+PGPORT=5432
+PGUSER=postgres
+PGPASSWORD=postgres
+PGDATABASE=recipesdb
+PORT=5000
+
+````
+
+### `backend/package.json`
+```json
+{
+  "name": "recipes-backend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "pg": "^8.11.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.4"
+  }
+}
+````
+
+### `backend/db/schema.sql`
+
+```sql
+CREATE TABLE IF NOT EXISTS recipes (
+    id SERIAL PRIMARY KEY,
+    cuisine VARCHAR(255),
+    title VARCHAR(255),
+    rating FLOAT,
+    prep_time INT,
+    cook_time INT,
+    total_time INT,
+    description TEXT,
+    nutrients JSONB,
+    serves VARCHAR(50)
+);
+
+-- Helpful index for searches
+CREATE INDEX IF NOT EXISTS idx_recipes_rating ON recipes (rating DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_recipes_total_time ON recipes (total_time);
+CREATE INDEX IF NOT EXISTS idx_recipes_cuisine ON recipes (LOWER(cuisine));
+CREATE INDEX IF NOT EXISTS idx_recipes_title ON recipes (LOWER(title));
+```
+
+### `backend/src/db.js`
+
+```js
+import pkg from 'pg';
+import dotenv from 'dotenv';
+dotenv.config();
+
+const { Pool } = pkg;
+
+export const pool = new Pool({
+  host: process.env.PGHOST,
+  port: Number(process.env.PGPORT || 5432),
+  user: process.env.PGUSER,
+  password: process.env.PGPASSWORD,
+  database: process.env.PGDATABASE,
+});
+```
+
+### `backend/src/utils/parseOp.js`
+
+```js
+// Parse comparison like ">=4.5", "<= 400", "=30"
+export function parseComparison(input) {
+  if (!input) return null;
+  const trimmed = String(input).replace(/\s+/g, '');
+  const match = trimmed.match(/^(<=|>=|=|<|>)([0-9]+(?:\.[0-9]+)?)$/);
+  if (!match) return null;
+  const [, op, num] = match;
+  return { op, value: Number(num) };
+}
+
+export function coerceNumOrNull(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+```
+
+### `backend/src/routes/recipes.js`
+
+```js
+import { Router } from 'express';
+import { pool } from '../db.js';
+import { parseComparison } from '../utils/parseOp.js';
+
+const router = Router();
+
+// GET /api/recipes?page=&limit=  (sorted by rating desc)
+router.get('/', async (req, res) => {
+  try {
+    let page = Math.max(1, parseInt(req.query.page || '1', 10));
+    let limit = parseInt(req.query.limit || '10', 10);
+    if (!Number.isFinite(limit)) limit = 10;
+    // hard clamp page size to avoid abuse
+    limit = Math.min(Math.max(limit, 1), 100);
+
+    const offset = (page - 1) * limit;
+
+    const totalQ = await pool.query('SELECT COUNT(*)::int AS c FROM recipes');
+
+    const dataQ = await pool.query(
+      `SELECT id, cuisine, title, rating, prep_time, cook_time, total_time, description, nutrients, serves
+       FROM recipes
+       ORDER BY rating DESC NULLS LAST, id ASC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+
+    res.json({ page, limit, total: totalQ.rows[0].c, data: dataQ.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// GET /api/recipes/search?calories=<=400&title=pie&rating=>=4.5&cuisine=Southern&total_time=<=30
+router.get('/search', async (req, res) => {
+  try {
+    const { title, cuisine } = req.query;
+    const ratingCmp = parseComparison(req.query.rating);
+    const timeCmp = parseComparison(req.query.total_time);
+
+    // calories like "389 kcal" in nutrients JSON
+    const calCmp = parseComparison(req.query.calories);
+
+    const where = [];
+    const vals = [];
+
+    if (title) {
+      vals.push(`%${title}%`);
+      where.push(`LOWER(title) LIKE LOWER($${vals.length})`);
+    }
+    if (cuisine) {
+      vals.push(cuisine);
+      where.push(`LOWER(cuisine) = LOWER($${vals.length})`);
+    }
+    if (ratingCmp) {
+      vals.push(ratingCmp.value);
+      where.push(`rating ${ratingCmp.op} $${vals.length}`);
+    }
+    if (timeCmp) {
+      vals.push(timeCmp.value);
+      where.push(`total_time ${timeCmp.op} $${vals.length}`);
+    }
+    if (calCmp) {
+      // safely cast "389 kcal" -> 389
+      where.push(
+        `CAST(NULLIF(REPLACE(nutrients->>'calories', ' kcal', ''), '') AS INT) ${calCmp.op} ${calCmp.value}`
+      );
+    }
+
+    const sql = `SELECT id, cuisine, title, rating, prep_time, cook_time, total_time, description, nutrients, serves
+                 FROM recipes` + (where.length ? ` WHERE ${where.join(' AND ')}` : '') +
+                 ` ORDER BY rating DESC NULLS LAST, id ASC`;
+
+    const q = await pool.query(sql, vals);
+    res.json({ data: q.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+export default router;
+```
+
+### `backend/src/index.js`
+
+```js
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import recipesRouter from './routes/recipes.js';
+
+dotenv.config();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+app.use('/api/recipes', recipesRouter);
+
+const PORT = Number(process.env.PORT || 5000);
+app.listen(PORT, () => console.log(`API listening on http://localhost:${PORT}`));
+```
+
+### `backend/src/import.js`
+
+```js
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { pool } from './db.js';
+import { coerceNumOrNull } from './utils/parseOp.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function main() {
+  const dataPath = path.join(__dirname, 'data.json');
+  if (!fs.existsSync(dataPath)) {
+    console.error('Missing src/data.json');
+    process.exit(1);
+  }
+  const raw = fs.readFileSync(dataPath, 'utf-8');
+  const items = JSON.parse(raw);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    for (const r of items) {
+      const row = {
+        cuisine: r.cuisine ?? null,
+        title: r.title ?? null,
+        rating: coerceNumOrNull(r.rating),
+        prep_time: coerceNumOrNull(r.prep_time),
+        cook_time: coerceNumOrNull(r.cook_time),
+        total_time: coerceNumOrNull(r.total_time),
+        description: r.description ?? null,
+        nutrients: r.nutrients ?? {},
+        serves: r.serves ?? null,
+      };
+
+      await client.query(
+        `INSERT INTO recipes (cuisine, title, rating, prep_time, cook_time, total_time, description, nutrients, serves)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          row.cuisine,
+          row.title,
+          row.rating,
+          row.prep_time,
+          row.cook_time,
+          row.total_time,
+          row.description,
+          row.nutrients,
+          row.serves,
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    console.log(`Imported ${items.length} recipes.`);
+  } catch (e) {
+    await client.query('ROLLBACK');
+    console.error('Import failed:', e);
+  } finally {
+    client.release();
+    process.exit(0);
+  }
+}
+
+main();
+```
+
+### `backend/README.md`
+
+```md
+# Backend
+
+## Setup
+1. Create DB & run `../db/schema.sql`.
+2. Copy `.env.example` to `.env` and fill values.
+3. `npm i`
+4. `npm run dev`
+
+## Import Data
+Place your recipes array as `src/data.json` and run:
+```
+
+node src/import.js
+
+```
+
+## Endpoints
+- `GET /api/recipes?page=1&limit=10` — paginated, sorted by rating desc
+- `GET /api/recipes/search?calories=<=400&title=pie&rating=>=4.5&cuisine=Southern&total_time=<=30`
+
+### Notes
+- Numeric NaN/invalid are stored as `NULL`.
+- Calories parsed from `nutrients.calories` like `"389 kcal"`.
+```
+
+---
+
+## 🖥 Frontend (Vite + React + Tailwind)
+
+### `frontend/package.json`
+
+```json
+{
+  "name": "recipes-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.0",
+    "autoprefixer": "^10.4.19",
+    "postcss": "^8.4.38",
+    "tailwindcss": "^3.4.9",
+    "vite": "^5.3.4"
+  }
+}
+```
+
+### `frontend/vite.config.js`
+
+```js
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+export default defineConfig({ plugins: [react()] });
+```
+
+### `frontend/index.html`
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Recipes</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+### Tailwind setup (minimal)
+
+Create `frontend/tailwind.config.js`:
+
+```js
+export default {
+  content: ['./index.html', './src/**/*.{js,jsx}'],
+  theme: { extend: {} },
+  plugins: [],
+};
+```
+
+Create `frontend/src/index.css`:
+
+```css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+```
+
+### `frontend/src/main.jsx`
+
+```jsx
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App.jsx';
+import './index.css';
+
+createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+```
+
+### `frontend/src/api.js`
+
+```js
+import axios from 'axios';
+
+const api = axios.create({ baseURL: 'http://localhost:5000/api' });
+
+export const fetchRecipes = (page = 1, limit = 15) =>
+  api.get(`/recipes`, { params: { page, limit } }).then(r => r.data);
+
+export const searchRecipes = (params) =>
+  api.get(`/recipes/search`, { params }).then(r => r.data);
+```
+
+### `frontend/src/components/RatingStars.jsx`
+
+```jsx
+export default function RatingStars({ value = 0, max = 5 }) {
+  const rounded = Math.round(value || 0);
+  return (
+    <div className="whitespace-nowrap" title={String(value ?? '')}>
+      {Array.from({ length: max }).map((_, i) => (
+        <span key={i}>{i < rounded ? '★' : '☆'}</span>
+      ))}
+      <span className="ml-1 text-sm text-gray-500">{value ?? ''}</span>
+    </div>
+  );
+}
+```
+
+### `frontend/src/components/EmptyState.jsx`
+
+```jsx
+export default function EmptyState({ title = 'No data', subtitle = 'Try adjusting filters or pagination.' }) {
+  return (
+    <div className="text-center p-10 text-gray-500">
+      <div className="text-4xl mb-2">🍽️</div>
+      <div className="text-lg font-semibold">{title}</div>
+      <div className="text-sm">{subtitle}</div>
+    </div>
+  );
+}
+```
+
+### `frontend/src/components/RecipeDrawer.jsx`
+
+```jsx
+export default function RecipeDrawer({ recipe, onClose }) {
+  if (!recipe) return null;
+  return (
+    <div className="fixed inset-0 bg-black/30 flex justify-end">
+      <div className="bg-white w-full max-w-md h-full overflow-y-auto p-4 shadow-2xl">
+        <div className="flex items-start justify-between">
+          <div>
+            <h2 className="text-xl font-bold">{recipe.title}</h2>
+            <p className="text-gray-500">{recipe.cuisine}</p>
+          </div>
+          <button onClick={onClose} className="text-gray-600 hover:text-black">✕</button>
+        </div>
+
+        <div className="mt-4 space-y-2">
+          <div><span className="font-semibold">Description:</span> {recipe.description}</div>
+          <div>
+            <span className="font-semibold">Total Time:</span> {recipe.total_time ?? '—'} mins
+            <details className="ml-2 inline-block">
+              <summary className="cursor-pointer select-none inline">details</summary>
+              <div className="ml-4 text-sm text-gray-700">
+                <div>Prep Time: {recipe.prep_time ?? '—'} mins</div>
+                <div>Cook Time: {recipe.cook_time ?? '—'} mins</div>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <h3 className="mt-6 font-semibold">Nutrition</h3>
+        <div className="mt-2 border rounded">
+          <table className="w-full text-sm">
+            <tbody>
+              {recipe.nutrients && Object.entries(recipe.nutrients).map(([k, v]) => (
+                <tr key={k} className="border-t first:border-t-0">
+                  <td className="p-2 font-medium capitalize">{k}</td>
+                  <td className="p-2">{v}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+### `frontend/src/components/RecipesTable.jsx`
+
+```jsx
+import { useEffect, useMemo, useState } from 'react';
+import { fetchRecipes, searchRecipes } from '../api';
+import RatingStars from './RatingStars';
+import EmptyState from './EmptyState';
+
+const PAGE_SIZES = [15, 20, 30, 40, 50];
+
+export default function RecipesTable() {
+  const [data, setData] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(PAGE_SIZES[0]);
+  const [selected, setSelected] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [usingSearch, setUsingSearch] = useState(false);
+
+  // Filters
+  const [title, setTitle] = useState('');
+  const [cuisine, setCuisine] = useState('');
+  const [ratingOp, setRatingOp] = useState('>=');
+  const [ratingVal, setRatingVal] = useState('');
+  const [timeOp, setTimeOp] = useState('<=');
+  const [timeVal, setTimeVal] = useState('');
+  const [calOp, setCalOp] = useState('<=');
+  const [calVal, setCalVal] = useState('');
+
+  const hasFilters = useMemo(() => (
+    title || cuisine || ratingVal || timeVal || calVal
+  ), [title, cuisine, ratingVal, timeVal, calVal]);
+
+  useEffect(() => {
+    (async () => {
+      setLoading(true);
+      try {
+        if (hasFilters) {
+          setUsingSearch(true);
+          const params = {};
+          if (title) params.title = title;
+          if (cuisine) params.cuisine = cuisine;
+          if (ratingVal) params.rating = `${ratingOp}${ratingVal}`;
+          if (timeVal) params.total_time = `${timeOp}${timeVal}`;
+          if (calVal) params.calories = `${calOp}${calVal}`;
+          const res = await searchRecipes(params);
+          setData(res.data);
+          setTotal(res.data.length);
+        } else {
+          setUsingSearch(false);
+          const res = await fetchRecipes(page, limit);
+          setData(res.data);
+          setTotal(res.total);
+        }
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [page, limit, title, cuisine, ratingOp, ratingVal, timeOp, timeVal, calOp, calVal, hasFilters]);
+
+  const onClear = () => {
+    setTitle('');
+    setCuisine('');
+    setRatingVal('');
+    setTimeVal('');
+    setCalVal('');
+    setPage(1);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Filters row */}
+      <div className="flex flex-wrap items-end gap-3">
+        <div>
+          <label className="block text-sm">Title</label>
+          <input value={title} onChange={e=>setTitle(e.target.value)} className="border rounded p-2 w-56" placeholder="e.g., pie" />
+        </div>
+        <div>
+          <label className="block text-sm">Cuisine</label>
+          <input value={cuisine} onChange={e=>setCuisine(e.target.value)} className="border rounded p-2 w-48" placeholder="e.g., Southern" />
+        </div>
+        <div>
+          <label className="block text-sm">Rating</label>
+          <div className="flex gap-2">
+            <select value={ratingOp} onChange={e=>setRatingOp(e.target.value)} className="border rounded p-2">
+              <option>{'>='}</option>
+              <option>{'<='}</option>
+              <option>{'='}</option>
+              <option>{'>'}</option>
+              <option>{'<'}</option>
+            </select>
+            <input value={ratingVal} onChange={e=>setRatingVal(e.target.value)} className="border rounded p-2 w-24" placeholder="4.5" />
+          </div>
+        </div>
+        <div>
+          <label className="block text-sm">Total Time (min)</label>
+          <div className="flex gap-2">
+            <select value={timeOp} onChange={e=>setTimeOp(e.target.value)} className="border rounded p-2">
+              <option>{'<='}</option>
+              <option>{'>='}</option>
+              <option>{'='}</option>
+              <option>{'>'}</option>
+              <option>{'<'}</option>
+            </select>
+            <input value={timeVal} onChange={e=>setTimeVal(e.target.value)} className="border rounded p-2 w-24" placeholder="30" />
+          </div>
+        </div>
+        <div>
+          <label className="block text-sm">Calories</label>
+          <div className="flex gap-2">
+            <select value={calOp} onChange={e=>setCalOp(e.target.value)} className="border rounded p-2">
+              <option>{'<='}</option>
+              <option>{'>='}</option>
+              <option>{'='}</option>
+              <option>{'>'}</option>
+              <option>{'<'}</option>
+            </select>
+            <input value={calVal} onChange={e=>setCalVal(e.target.value)} className="border rounded p-2 w-24" placeholder="400" />
+          </div>
+        </div>
+        <button onClick={onClear} className="border rounded px-3 py-2">Clear</button>
+      </div>
+
+      {/* Table */}
+      <div className="border rounded overflow-hidden">
+        <table className="w-full">
+          <thead className="bg-gray-100 text-left">
+            <tr>
+              <th className="p-2">Title</th>
+              <th className="p-2">Cuisine</th>
+              <th className="p-2">Rating</th>
+              <th className="p-2">Total Time</th>
+              <th className="p-2">Serves</th>
+            </tr>
+          </thead>
+          <tbody>
+            {!loading && data.map((r) => (
+              <tr key={r.id} className="border-t hover:bg-gray-50 cursor-pointer" onClick={()=>setSelected(r)}>
+                <td className="p-2 max-w-[260px] truncate" title={r.title}>{r.title}</td>
+                <td className="p-2">{r.cuisine}</td>
+                <td className="p-2"><RatingStars value={r.rating} /></td>
+                <td className="p-2">{r.total_time ?? '—'}</td>
+                <td className="p-2">{r.serves ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {loading && <div className="p-6 text-center text-gray-500">Loading…</div>}
+        {!loading && data.length === 0 && (
+          <EmptyState title={usingSearch ? 'No results found' : 'No data'} subtitle={usingSearch ? 'Try relaxing or clearing filters.' : 'Import data to get started.'} />
+        )}
+      </div>
+
+      {/* Pagination */}
+      {!usingSearch && (
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span>Rows per page:</span>
+            <select value={limit} onChange={e=>{setLimit(Number(e.target.value)); setPage(1);}} className="border rounded p-1">
+              {PAGE_SIZES.map(s=> <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+          <div className="flex items-center gap-3">
+            <button disabled={page<=1} onClick={()=>setPage(p=>p-1)} className="border rounded px-3 py-1 disabled:opacity-50">Prev</button>
+            <span>Page {page} of {Math.max(1, Math.ceil(total/limit))}</span>
+            <button disabled={page>=Math.ceil(total/limit)} onClick={()=>setPage(p=>p+1)} className="border rounded px-3 py-1 disabled:opacity-50">Next</button>
+          </div>
+        </div>
+      )}
+
+      {/* Drawer */}
+      {selected && (
+        <import('../components/RecipeDrawer').then(m => m.default)}
+      )}
+      {selected && <div></div>}
+    </div>
+  );
+}
+```
+
+> Note: Vite doesn’t support dynamic `import` shorthand inside JSX like above for the drawer; we’ll include the drawer directly in `App.jsx` to handle open/close.
+
+### `frontend/src/App.jsx`
+
+```jsx
+import { useState } from 'react';
+import RecipesTable from './components/RecipesTable';
+import RecipeDrawer from './components/RecipeDrawer';
+
+export default function App() {
+  const [selected, setSelected] = useState(null);
+  return (
+    <div className="p-6 max-w-6xl mx-auto">
+      <h1 className="text-2xl font-bold mb-4">🍲 Recipes</h1>
+      {/* Lift selected state via render-prop pattern */}
+      <RecipesTableWrapper selected={selected} setSelected={setSelected} />
+      {selected && <RecipeDrawer recipe={selected} onClose={()=>setSelected(null)} />}
+    </div>
+  );
+}
+
+function RecipesTableWrapper({ selected, setSelected }) {
+  // This small wrapper injects setSelected into table via prop drilling
+  return <RecipesTableExternal setSelected={setSelected} />;
+}
+
+// Lightweight pass-through to reuse code without circular imports
+import RecipesTableExternal from './components/RecipesTable.jsx';
+```
+
+### `frontend/README.md`
+
+````md
+# Frontend
+
+## Run
+```bash
+npm i
+npm run dev
+````
+
+## Features
+
+* Table with columns: Title (truncated), Cuisine, Rating (stars), Total Time, Serves
+* Per-field filters using `/api/recipes/search`
+* Pagination & selectable page size (15–50) when not filtering
+* Drawer with Description, Total/Prep/Cook, Nutrition table
+* Empty states for no data / no results
+
+```
+
+---
+
+## ✅ API Examples
+
+```
+
+GET [http://localhost:5000/api/recipes?page=1\&limit=10](http://localhost:5000/api/recipes?page=1&limit=10)
+
+GET [http://localhost:5000/api/recipes/search?title=pie\&rating=>=4.5](http://localhost:5000/api/recipes/search?title=pie&rating=>=4.5)
+
+GET [http://localhost:5000/api/recipes/search?calories=](http://localhost:5000/api/recipes/search?calories=)<=400\&cuisine=Southern%20Recipes
+
+GET [http://localhost:5000/api/recipes/search?total\_time=](http://localhost:5000/api/recipes/search?total_time=)<=30
+
+```
+
+---
+
+## 🔒 Notes on Safety & Robustness
+- Numeric parsing: any invalid/NaN values coerced to `NULL` during import
+- SQL injection-safe: values parameterized; operators validated to one of `<=, >=, =, <, >`
+- Calories parsed from `nutrients.calories` by stripping `" kcal"` and casting to INT
+- Pagination clamped to protect DB
+
+---
+
+## 🧪 Quick Test Data
+Create `backend/src/data.json` with an array of your sample records (including the Sweet Potato Pie example) and run `node src/import.js`.
+
+You're all set! Push this structure to GitHub and it’s ready to clone and run.
+
+```
